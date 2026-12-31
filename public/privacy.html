@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Privacy Policy — Dailies</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      max-width: 680px;
+      margin: 40px auto;
+      padding: 0 20px 60px;
+      line-height: 1.65;
+      color: #14171f;
+      background: #faf9f6;
+    }
+    h1 { font-size: 26px; margin-bottom: 6px; }
+    h2 { font-size: 17px; margin-top: 28px; }
+    p, li { color: #3d4350; font-size: 15px; }
+    a { color: #0f766e; }
+    .meta { color: #6e7482; font-size: 13px; margin-bottom: 24px; }
+  </style>
+</head>
+<body>
+  <h1>Dailies Privacy Policy</h1>
+  <div class="meta">Last updated: December 30, 2026</div>
+
+  <p><strong>Dailies</strong> (<code>dailies.davidrayfu.com</code>) is a client-side daily activity tracker. We do not operate a database server, we do not run ads or tracking analytics, and we never collect or sell your data.</p>
+
+  <h2>1. How Your Data Is Stored</h2>
+  <ul>
+    <li><strong>Local Mode:</strong> Activities and completion history are saved only in your browser's <code>localStorage</code>.</li>
+    <li><strong>Google Drive Mode (optional):</strong> When you sign in with Google, Dailies requests only the narrow <code>drive.file</code> permission so it can create and read/write its own <code>dailies-data.json</code> file in your Google Drive. Dailies cannot see or access any other files in your Drive.</li>
+  </ul>
+
+  <h2>2. Google User Data Usage</h2>
+  <p>Dailies runs in your browser and communicates directly with Google Drive APIs (<code>www.googleapis.com/drive/v3</code> and <code>www.googleapis.com/upload/drive/v3</code>). If the optional OAuth refresh worker is enabled for persistent sign-in, it only exchanges OAuth tokens and never stores or inspects your activity data.</p>
+
+  <h2>3. Deletion &amp; Revocation</h2>
+  <p>You can revoke Dailies' access at any time from your <a href="https://myaccount.google.com/permissions" target="_blank" rel="noopener noreferrer">Google Account Permissions</a> page, and delete <code>dailies-data.json</code> directly from your Google Drive.</p>
+
+  <p style="margin-top:32px;"><a href="/">← Back to Dailies</a></p>
+</body>
+</html>
