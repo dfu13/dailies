@@ -3,11 +3,13 @@ import {
   computeActivityHistory,
   computeOverallHistory,
   createEmptyState,
+  DEFAULT_ACTIVITY_TIME,
   formatRepeatRule,
   formatTime12h,
   getActivitiesForDate,
   mergeStates,
   normalizeRepeatRule,
+  normalizeState,
   sortActivitiesForDay,
   toggleCompletion,
 } from './model';
@@ -18,7 +20,7 @@ function makeActivity(overrides: Partial<Activity>): Activity {
     id: overrides.id ?? 'a1',
     name: overrides.name ?? 'Test Activity',
     repeat: overrides.repeat ?? { type: 'daily' },
-    time: overrides.time ?? null,
+    time: overrides.time ?? DEFAULT_ACTIVITY_TIME,
     notes: overrides.notes ?? '',
     startDate: overrides.startDate ?? '2026-12-01',
     order: overrides.order ?? 0,
@@ -30,18 +32,32 @@ function makeActivity(overrides: Partial<Activity>): Activity {
 }
 
 describe('schedule & sorting logic', () => {
-  it('sorts timed activities chronologically before untimed ones, preserving tie-break order', () => {
+  it('sorts activities chronologically by time and preserves manual tie-break order', () => {
     const items = [
-      makeActivity({ id: 'u2', name: 'Untimed B', time: null, order: 2 }),
       makeActivity({ id: 't3', name: 'Evening', time: '21:15', order: 0 }),
       makeActivity({ id: 't1', name: 'Morning', time: '07:00', order: 5 }),
-      makeActivity({ id: 'u1', name: 'Untimed A', time: null, order: 1 }),
+      makeActivity({ id: 'def2', name: 'Default B', time: '09:00', order: 2 }),
       makeActivity({ id: 't2', name: 'Noon', time: '12:30', order: 3 }),
+      makeActivity({ id: 'def1', name: 'Default A', time: '09:00', order: 1 }),
       makeActivity({ id: 't1b', name: 'Morning B', time: '07:00', order: 2 }),
     ];
 
     const sorted = sortActivitiesForDay(items);
-    expect(sorted.map((a) => a.id)).toEqual(['t1b', 't1', 't2', 't3', 'u1', 'u2']);
+    expect(sorted.map((a) => a.id)).toEqual(['t1b', 't1', 'def1', 'def2', 't2', 't3']);
+  });
+
+  it('defaults missing or null times to 09:00 when normalizing saved state', () => {
+    const normalized = normalizeState({
+      version: 1,
+      activities: [
+        { id: 'legacy', name: 'Legacy untimed', repeat: { type: 'daily' }, time: null },
+        { id: 'explicit', name: 'Early run', repeat: { type: 'daily' }, time: '06:30' },
+      ],
+      completions: {},
+    });
+
+    expect(normalized.activities.find((a) => a.id === 'legacy')?.time).toBe('09:00');
+    expect(normalized.activities.find((a) => a.id === 'explicit')?.time).toBe('06:30');
   });
 
   it('filters activities by daily vs specific weekdays', () => {

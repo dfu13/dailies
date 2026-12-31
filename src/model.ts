@@ -29,6 +29,7 @@ export const WEEKDAYS: ReadonlyArray<{
 
 export const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 export const TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
+export const DEFAULT_ACTIVITY_TIME = '09:00';
 
 export function createEmptyState(): DailiesState {
   return {
@@ -564,7 +565,10 @@ export function normalizeState(raw: unknown): DailiesState {
         }
       }
 
-      const time = typeof a.time === 'string' && TIME_RE.test(a.time.trim()) ? a.time.trim() : null;
+      const time =
+        typeof a.time === 'string' && TIME_RE.test(a.time.trim())
+          ? a.time.trim()
+          : DEFAULT_ACTIVITY_TIME;
       const notes = typeof a.notes === 'string' ? a.notes.trim() : '';
       const startDate =
         typeof a.startDate === 'string' && DATE_RE.test(a.startDate) ? a.startDate : today;

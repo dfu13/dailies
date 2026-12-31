@@ -33,6 +33,7 @@ import {
   addDays,
   computeOverallHistory,
   computeStateFingerprint,
+  DEFAULT_ACTIVITY_TIME,
   formatReadableDate,
   formatRepeatRule,
   formatShortDate,
@@ -48,6 +49,7 @@ import {
   normalizeState,
   parseTimeToMinutes,
   sortActivitiesForDay,
+  TIME_RE,
   toggleCompletion,
   WEEKDAYS,
 } from './model';
@@ -116,7 +118,7 @@ function createBlankDraft(): ActivityFormDraft {
     name: '',
     repeatType: 'daily',
     days: [],
-    time: '',
+    time: DEFAULT_ACTIVITY_TIME,
     notes: '',
     startDate: getTodayDateKey(),
     error: '',
@@ -537,8 +539,8 @@ function loadSampleRoutine(): void {
       id: generateId(),
       name: 'Take vitamins',
       repeat: { type: 'daily' },
-      time: null,
-      notes: 'Anytime with a meal',
+      time: DEFAULT_ACTIVITY_TIME,
+      notes: 'With morning meal',
       startDate: start,
       order: 4,
       archived: false,
@@ -604,7 +606,7 @@ function openEditActivityForm(activityId: string): void {
     name: act.name,
     repeatType: act.repeat.type,
     days: act.repeat.type === 'weekdays' ? [...act.repeat.days] : [1, 2, 3, 4, 5],
-    time: act.time || '',
+    time: act.time || DEFAULT_ACTIVITY_TIME,
     notes: act.notes || '',
     startDate: act.startDate,
     error: '',
@@ -635,7 +637,12 @@ function saveDraftActivity(): void {
     repeat = normalizeRepeatRule({ type: 'weekdays', days: ui.draft.days });
   }
 
-  const time = ui.draft.time.trim() || null;
+  const time = ui.draft.time.trim();
+  if (!TIME_RE.test(time)) {
+    ui.draft.error = 'Please choose a valid time for this activity.';
+    render();
+    return;
+  }
   const notes = ui.draft.notes.trim();
   const startDate = ui.draft.startDate || getTodayDateKey();
   const now = Date.now();
@@ -906,10 +913,6 @@ function renderTodayView(): string {
   const now = new Date();
   const nowMinutes = now.getHours() * 60 + now.getMinutes();
 
-  const timedActivities = scheduled.filter((a) => a.time !== null);
-  const anytimeActivities = scheduled.filter((a) => a.time === null);
-  const hasBothGroups = timedActivities.length > 0 && anytimeActivities.length > 0;
-
   const renderChecklistItem = (act: Activity): string => {
     const done = isCompletedOnDate(state.completions, dateKey, act.id);
     const doneTs = getCompletionTimestamp(state.completions, dateKey, act.id);
@@ -940,11 +943,7 @@ function renderTodayView(): string {
         </button>
 
         <span class="check-right">
-          ${
-            act.time
-              ? `<span class="time-chip ${isOverdue ? 'overdue' : ''}">${ICONS.clock} ${escapeHtml(formatTime12h(act.time))}</span>`
-              : `<span class="time-chip anytime">Anytime</span>`
-          }
+          <span class="time-chip ${isOverdue ? 'overdue' : ''}">${ICONS.clock} ${escapeHtml(formatTime12h(act.time))}</span>
           <button
             class="icon-btn sm row-edit-btn"
             data-action="edit-activity"
@@ -966,7 +965,7 @@ function renderTodayView(): string {
         <div class="empty-icon">${ICONS.sparkles}</div>
         <h2 class="empty-title">Build your daily routine</h2>
         <p class="empty-text">
-          Add the activities you want to stay consistent with — repeat every day or on specific weekdays, with optional times to order your day.
+          Add the activities you want to stay consistent with — repeat every day or on specific weekdays, ordered chronologically by time.
         </p>
         <div class="empty-actions">
           <button id="empty-add-btn" class="btn btn-primary" data-action="open-new-activity">
@@ -993,34 +992,9 @@ function renderTodayView(): string {
     `;
   } else {
     listContent = `
-      ${
-        timedActivities.length > 0
-          ? `
-            ${
-              hasBothGroups
-                ? `<div class="section-divider"><span class="section-label">Scheduled</span></div>`
-                : ''
-            }
-            <div class="checklist">
-              ${timedActivities.map(renderChecklistItem).join('')}
-            </div>
-          `
-          : ''
-      }
-      ${
-        anytimeActivities.length > 0
-          ? `
-            ${
-              hasBothGroups
-                ? `<div class="section-divider"><span class="section-label">Anytime</span></div>`
-                : ''
-            }
-            <div class="checklist">
-              ${anytimeActivities.map(renderChecklistItem).join('')}
-            </div>
-          `
-          : ''
-      }
+      <div class="checklist">
+        ${scheduled.map(renderChecklistItem).join('')}
+      </div>
     `;
   }
 
@@ -1117,7 +1091,7 @@ function renderTodayView(): string {
                         (a) => `
                           <div class="unscheduled-item">
                             <span>${escapeHtml(a.name)}</span>
-                            <span>${escapeHtml(formatRepeatRule(a.repeat))}${a.time ? ` · ${escapeHtml(formatTime12h(a.time))}` : ''}</span>
+                            <span>${escapeHtml(formatRepeatRule(a.repeat))} · ${escapeHtml(formatTime12h(a.time))}</span>
                           </div>
                         `,
                       )
@@ -1212,21 +1186,15 @@ function renderActivityForm(): string {
         </div>
 
         <div class="field">
-          <label class="field-label" for="activity-time-input">Time (optional)</label>
-          <div class="time-input-wrap">
-            <input
-              id="activity-time-input"
-              class="input"
-              type="time"
-              value="${escapeHtml(d.time)}"
-            />
-            ${
-              d.time
-                ? `<button type="button" class="btn btn-sm btn-ghost" data-action="clear-draft-time">Clear</button>`
-                : ''
-            }
-          </div>
-          <span class="field-hint">Timed activities appear first in chronological order in Today.</span>
+          <label class="field-label" for="activity-time-input">Time</label>
+          <input
+            id="activity-time-input"
+            class="input"
+            type="time"
+            value="${escapeHtml(d.time)}"
+            required
+          />
+          <span class="field-hint">Sets the chronological order in Today (defaults to 9:00 AM).</span>
         </div>
 
         <div class="field">
@@ -1297,9 +1265,9 @@ function renderActivitiesView(): string {
             ${active
               .map((act, idx) => {
                 const prevSameBucket =
-                  idx > 0 && (active[idx - 1].time || '') === (act.time || '');
+                  idx > 0 && active[idx - 1].time === act.time;
                 const nextSameBucket =
-                  idx < active.length - 1 && (active[idx + 1].time || '') === (act.time || '');
+                  idx < active.length - 1 && active[idx + 1].time === act.time;
                 const confirmingDelete = ui.deleteConfirmId === act.id;
 
                 return `
@@ -1308,11 +1276,7 @@ function renderActivitiesView(): string {
                       <div class="manage-title-row">
                         <span class="manage-title">${escapeHtml(act.name)}</span>
                         <span class="schedule-pill">${escapeHtml(formatRepeatRule(act.repeat))}</span>
-                        ${
-                          act.time
-                            ? `<span class="time-chip">${ICONS.clock} ${escapeHtml(formatTime12h(act.time))}</span>`
-                            : `<span class="time-chip anytime">Anytime</span>`
-                        }
+                        <span class="time-chip">${ICONS.clock} ${escapeHtml(formatTime12h(act.time))}</span>
                       </div>
                       ${act.notes ? `<div class="manage-notes">${escapeHtml(act.notes)}</div>` : ''}
                     </div>
@@ -1934,12 +1898,6 @@ appEl.addEventListener('click', (e) => {
     return;
   }
 
-  if (action === 'clear-draft-time') {
-    ui.draft.time = '';
-    render();
-    return;
-  }
-
   if (action === 'move-up') {
     const id = actionEl.dataset.id;
     if (id) moveActivityOrder(id, -1);
@@ -2008,7 +1966,7 @@ appEl.addEventListener('input', (e) => {
     ui.draft.error = '';
   } else if (target.id === 'activity-time-input') {
     ui.draft.time = target.value;
-    render();
+    ui.draft.error = '';
   } else if (target.id === 'activity-start-input') {
     ui.draft.startDate = target.value;
   } else if (target.id === 'activity-notes-input') {

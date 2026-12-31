@@ -14,13 +14,13 @@ export interface Activity {
   id: string;
   name: string;
   repeat: RepeatRule;
-  /** Optional 24-hour time string "HH:MM" (e.g. "07:30"), or null if anytime */
-  time: string | null;
+  /** Required 24-hour time string "HH:MM" (defaults to "09:00") */
+  time: string;
   /** Optional short cue or description */
   notes: string;
   /** YYYY-MM-DD local date when tracking started */
   startDate: string;
-  /** Tie-breaker sort order for untimed or same-time activities */
+  /** Tie-breaker sort order for same-time activities */
   order: number;
   archived: boolean;
   archivedAt: string | null;
