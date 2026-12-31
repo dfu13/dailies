@@ -62,6 +62,7 @@ export interface ConnectedDriveFile {
   id: string;
   name: string;
   modifiedTime: string;
+  headRevisionId?: string;
 }
 
 export type SyncStatus =

@@ -21,13 +21,13 @@ export class GoogleApiError extends Error {
 export class DriveConflictError extends Error {
   remoteState: DailiesState;
   remoteFingerprint: string;
-  remoteModifiedTime: string;
-  constructor(remoteState: DailiesState, remoteFingerprint: string, remoteModifiedTime: string) {
+  remoteFile: ConnectedDriveFile;
+  constructor(remoteState: DailiesState, remoteFingerprint: string, remoteFile: ConnectedDriveFile) {
     super('Your Dailies Drive file was updated on another device or tab.');
     this.name = 'DriveConflictError';
     this.remoteState = remoteState;
     this.remoteFingerprint = remoteFingerprint;
-    this.remoteModifiedTime = remoteModifiedTime;
+    this.remoteFile = remoteFile;
   }
 }
 
@@ -231,7 +231,7 @@ async function driveFetch<T>(
   const headers = new Headers(init.headers || {});
   headers.set('Authorization', `Bearer ${accessToken}`);
 
-  const res = await fetch(url, { ...init, headers });
+  const res = await fetch(url, { ...init, headers, cache: 'no-store' });
   if (!res.ok) {
     let msg = `Google Drive request failed (${res.status})`;
     try {
@@ -272,9 +272,14 @@ export async function findDailiesDriveFile(
   accessToken: string,
 ): Promise<ConnectedDriveFile | null> {
   const q = encodeURIComponent(`name = '${DRIVE_FILE_NAME}' and trashed = false`);
-  const url = `https://www.googleapis.com/drive/v3/files?q=${q}&spaces=drive&orderBy=modifiedTime%20desc&pageSize=5&fields=files(id,name,modifiedTime)`;
+  const url = `https://www.googleapis.com/drive/v3/files?q=${q}&spaces=drive&orderBy=modifiedTime%20desc&pageSize=5&fields=files(id,name,modifiedTime,headRevisionId)`;
   const data = await driveFetch<{
-    files?: Array<{ id?: string; name?: string; modifiedTime?: string }>;
+    files?: Array<{
+      id?: string;
+      name?: string;
+      modifiedTime?: string;
+      headRevisionId?: string;
+    }>;
   }>(url, accessToken);
 
   const first = data.files?.[0];
@@ -283,6 +288,7 @@ export async function findDailiesDriveFile(
     id: first.id,
     name: first.name || DRIVE_FILE_NAME,
     modifiedTime: first.modifiedTime || '',
+    headRevisionId: first.headRevisionId || '',
   };
 }
 
@@ -290,11 +296,12 @@ export async function getDriveFileMeta(
   accessToken: string,
   fileId: string,
 ): Promise<ConnectedDriveFile> {
-  const url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=id,name,modifiedTime,trashed`;
+  const url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=id,name,modifiedTime,headRevisionId,trashed`;
   const data = await driveFetch<{
     id?: string;
     name?: string;
     modifiedTime?: string;
+    headRevisionId?: string;
     trashed?: boolean;
   }>(url, accessToken);
 
@@ -305,6 +312,7 @@ export async function getDriveFileMeta(
     id: data.id,
     name: data.name || DRIVE_FILE_NAME,
     modifiedTime: data.modifiedTime || '',
+    headRevisionId: data.headRevisionId || '',
   };
 }
 
@@ -316,6 +324,7 @@ export async function readDailiesDriveFile(
   const url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
   const res = await fetch(url, {
     headers: { Authorization: `Bearer ${accessToken}` },
+    cache: 'no-store',
   });
 
   if (!res.ok) {
@@ -362,8 +371,13 @@ export async function createDailiesDriveFile(
     `${payloadJson}\r\n` +
     `--${boundary}--`;
 
-  const created = await driveFetch<{ id: string; name: string; modifiedTime: string }>(
-    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,modifiedTime',
+  const created = await driveFetch<{
+    id: string;
+    name: string;
+    modifiedTime: string;
+    headRevisionId?: string;
+  }>(
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,modifiedTime,headRevisionId',
     accessToken,
     {
       method: 'POST',
@@ -379,6 +393,7 @@ export async function createDailiesDriveFile(
       id: created.id,
       name: created.name || DRIVE_FILE_NAME,
       modifiedTime: created.modifiedTime || '',
+      headRevisionId: created.headRevisionId || '',
     },
     fingerprint: computeStateFingerprint(state),
   };
@@ -389,28 +404,41 @@ export async function saveDailiesDriveFile(
   fileId: string,
   state: DailiesState,
   options?: {
+    expectedHeadRevisionId?: string | null;
     expectedModifiedTime?: string | null;
     expectedFingerprint?: string | null;
     force?: boolean;
   },
 ): Promise<{ file: ConnectedDriveFile; fingerprint: string }> {
-  // Fast pre-write conflict check using Drive modifiedTime (and fingerprint fallback)
-  if (!options?.force && options?.expectedModifiedTime) {
+  const nextFingerprint = computeStateFingerprint(state);
+
+  // Pre-write revision check: prefer immutable headRevisionId over modifiedTime
+  if (!options?.force && (options?.expectedHeadRevisionId || options?.expectedModifiedTime)) {
     const latestMeta = await getDriveFileMeta(accessToken, fileId);
-    if (latestMeta.modifiedTime && latestMeta.modifiedTime !== options.expectedModifiedTime) {
+    const revChanged = options.expectedHeadRevisionId
+      ? Boolean(latestMeta.headRevisionId && latestMeta.headRevisionId !== options.expectedHeadRevisionId)
+      : Boolean(latestMeta.modifiedTime && latestMeta.modifiedTime !== options.expectedModifiedTime);
+
+    if (revChanged) {
       const remote = await readDailiesDriveFile(accessToken, fileId);
+      // If remote already matches what we're writing, skip redundant upload
+      if (remote.fingerprint === nextFingerprint) {
+        return { file: remote.file, fingerprint: remote.fingerprint };
+      }
+      // Only flag divergence if remote actually differs from our last synced snapshot
       if (options.expectedFingerprint && remote.fingerprint !== options.expectedFingerprint) {
-        throw new DriveConflictError(
-          remote.state,
-          remote.fingerprint,
-          remote.file.modifiedTime,
-        );
+        throw new DriveConflictError(remote.state, remote.fingerprint, remote.file);
       }
     }
   }
 
-  const updated = await driveFetch<{ id: string; name: string; modifiedTime: string }>(
-    `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(fileId)}?uploadType=media&fields=id,name,modifiedTime`,
+  const updated = await driveFetch<{
+    id: string;
+    name: string;
+    modifiedTime: string;
+    headRevisionId?: string;
+  }>(
+    `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(fileId)}?uploadType=media&fields=id,name,modifiedTime,headRevisionId`,
     accessToken,
     {
       method: 'PATCH',
@@ -426,7 +454,8 @@ export async function saveDailiesDriveFile(
       id: updated.id,
       name: updated.name || DRIVE_FILE_NAME,
       modifiedTime: updated.modifiedTime || '',
+      headRevisionId: updated.headRevisionId || '',
     },
-    fingerprint: computeStateFingerprint(state),
+    fingerprint: nextFingerprint,
   };
 }

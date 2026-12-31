@@ -1,16 +1,19 @@
 import './styles.css';
 import {
   clearGoogleConfigOverride,
+  clearLastSyncedState,
   clearSavedAuthSession,
   clearSavedDriveFile,
   getGoogleConfig,
   getSavedAuthSession,
   getSavedDriveFile,
   getSavedTheme,
+  loadLastSyncedState,
   loadLocalState,
   saveAuthSession,
   saveDriveFileMeta,
   saveGoogleConfigOverride,
+  saveLastSyncedState,
   saveLocalState,
   saveTheme,
 } from './config';
@@ -45,6 +48,7 @@ import {
   hasAnyData,
   isCompletedOnDate,
   mergeStates,
+  mergeThreeWay,
   normalizeRepeatRule,
   normalizeState,
   parseTimeToMinutes,
@@ -106,11 +110,20 @@ let state: DailiesState = loadLocalState();
 let authSession: StoredAuthSession | null = getSavedAuthSession();
 let userProfile: GoogleUserProfile | null = null;
 let driveFile: ConnectedDriveFile | null = getSavedDriveFile();
+let lastSyncedState: DailiesState | null = loadLastSyncedState();
+let lastSyncedFingerprint: string | null = lastSyncedState
+  ? computeStateFingerprint(lastSyncedState)
+  : null;
 let syncStatus: SyncStatus = 'local';
-let lastSyncedFingerprint: string | null = null;
+let localRevision = 0;
+let syncedRevision = 0;
 let saveTimer: number | null = null;
+let retryTimer: number | null = null;
+let retryCount = 0;
+let mergeRetryCount = 0;
 let toastTimer: number | null = null;
 let isSyncInFlight = false;
+let pendingForceSave = false;
 
 function createBlankDraft(): ActivityFormDraft {
   return {
@@ -200,9 +213,39 @@ function formatRateClass(rate: number | null): string {
 
 /* ===== State Persistence & Google Drive Sync ===== */
 
+function recordSyncedSnapshot(
+  file: ConnectedDriveFile,
+  syncedSnapshot: DailiesState,
+  fingerprint: string,
+  rev: number,
+): void {
+  driveFile = file;
+  saveDriveFileMeta(file);
+  lastSyncedState = syncedSnapshot;
+  lastSyncedFingerprint = fingerprint;
+  saveLastSyncedState(syncedSnapshot);
+  syncedRevision = Math.max(syncedRevision, rev);
+  retryCount = 0;
+  mergeRetryCount = 0;
+}
+
+function clearSyncTimers(): void {
+  if (saveTimer !== null) {
+    window.clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  if (retryTimer !== null) {
+    window.clearTimeout(retryTimer);
+    retryTimer = null;
+  }
+}
+
 function commitState(nextState: DailiesState, skipDriveSave = false): void {
   state = nextState;
   saveLocalState(state);
+  if (!skipDriveSave) {
+    localRevision += 1;
+  }
   render();
   if (!skipDriveSave && driveFile && authSession) {
     scheduleDriveSave();
@@ -229,49 +272,111 @@ async function ensureFreshAccessToken(): Promise<string> {
   throw new GoogleApiError('Your Google session expired. Sign in again to resume syncing.', 401);
 }
 
-function scheduleDriveSave(): void {
-  if (saveTimer !== null) window.clearTimeout(saveTimer);
-  syncStatus = 'saving';
+function scheduleDriveSave(delayMs = 800): void {
+  clearSyncTimers();
+  retryCount = 0;
+  if (syncStatus !== 'expired') {
+    syncStatus = 'saving';
+  }
   render();
 
   saveTimer = window.setTimeout(() => {
     saveTimer = null;
     void pushStateToDrive(false);
-  }, 500);
+  }, delayMs);
+}
+
+function isTransientDriveError(err: unknown): boolean {
+  if (err instanceof GoogleApiError) {
+    return err.status === 429 || err.status >= 500;
+  }
+  // Network offline / fetch TypeError
+  return err instanceof TypeError;
 }
 
 async function pushStateToDrive(force: boolean): Promise<void> {
   if (!driveFile || !authSession) return;
+  if (force) pendingForceSave = true;
+
+  // Serialize writes: if an upload is already running, it will automatically
+  // pick up the newer localRevision / pendingForceSave when it completes.
   if (isSyncInFlight) return;
+
   isSyncInFlight = true;
   syncStatus = 'saving';
   ui.driveError = null;
   render();
 
+  // Capture an immutable snapshot of what we are uploading right now
+  const snapshot = state;
+  const snapshotRev = localRevision;
+  const useForce = pendingForceSave;
+  pendingForceSave = false;
+
+  let shouldChainNext = false;
+
   try {
+    // If rapid toggling brought the state back to what's already synced in Drive, skip the upload
+    if (
+      !useForce &&
+      lastSyncedFingerprint &&
+      computeStateFingerprint(snapshot) === lastSyncedFingerprint
+    ) {
+      syncedRevision = Math.max(syncedRevision, snapshotRev);
+      retryCount = 0;
+      mergeRetryCount = 0;
+      if (localRevision === syncedRevision && saveTimer === null) {
+        syncStatus = 'synced';
+      }
+      return;
+    }
+
     const token = await ensureFreshAccessToken();
-    const saved = await saveDailiesDriveFile(token, driveFile.id, state, {
+    const saved = await saveDailiesDriveFile(token, driveFile.id, snapshot, {
+      expectedHeadRevisionId: driveFile.headRevisionId,
       expectedModifiedTime: driveFile.modifiedTime,
       expectedFingerprint: lastSyncedFingerprint,
-      force,
+      force: useForce,
     });
-    driveFile = saved.file;
-    lastSyncedFingerprint = saved.fingerprint;
-    saveDriveFileMeta(driveFile);
-    syncStatus = 'synced';
+
+    recordSyncedSnapshot(saved.file, snapshot, saved.fingerprint, snapshotRev);
+    if (localRevision === syncedRevision && saveTimer === null) {
+      syncStatus = 'synced';
+    } else {
+      shouldChainNext = true;
+    }
   } catch (err) {
     if (err instanceof DriveConflictError) {
-      syncStatus = 'conflict';
-      ui.pendingMerge = {
-        mode: 'conflict',
-        remoteFile: {
-          id: driveFile.id,
-          name: driveFile.name,
-          modifiedTime: err.remoteModifiedTime,
-        },
-        remoteState: err.remoteState,
-        remoteFingerprint: err.remoteFingerprint,
-      };
+      // Automatically 3-way merge when we have a common synced ancestor
+      if (lastSyncedState && mergeRetryCount < 2) {
+        mergeRetryCount += 1;
+        const merged = mergeThreeWay(lastSyncedState, state, err.remoteState);
+        driveFile = err.remoteFile;
+        saveDriveFileMeta(driveFile);
+        lastSyncedState = err.remoteState;
+        lastSyncedFingerprint = err.remoteFingerprint;
+        saveLastSyncedState(err.remoteState);
+
+        state = merged;
+        saveLocalState(merged);
+        localRevision += 1;
+
+        if (computeStateFingerprint(merged) === err.remoteFingerprint) {
+          syncedRevision = localRevision;
+          syncStatus = 'synced';
+        } else {
+          shouldChainNext = true;
+        }
+        showToast('Merged updates from Google Drive');
+      } else {
+        syncStatus = 'conflict';
+        ui.pendingMerge = {
+          mode: 'conflict',
+          remoteFile: err.remoteFile,
+          remoteState: err.remoteState,
+          remoteFingerprint: err.remoteFingerprint,
+        };
+      }
     } else if (err instanceof GoogleApiError && err.status === 401) {
       syncStatus = 'expired';
       ui.driveError = err.message;
@@ -279,31 +384,68 @@ async function pushStateToDrive(force: boolean): Promise<void> {
       // File was deleted in Drive — recreate it cleanly
       try {
         const token = await ensureFreshAccessToken();
-        const created = await createDailiesDriveFile(token, state);
-        driveFile = created.file;
-        lastSyncedFingerprint = created.fingerprint;
-        saveDriveFileMeta(driveFile);
-        syncStatus = 'synced';
+        const created = await createDailiesDriveFile(token, snapshot);
+        recordSyncedSnapshot(created.file, snapshot, created.fingerprint, snapshotRev);
+        if (localRevision === syncedRevision && saveTimer === null) {
+          syncStatus = 'synced';
+        } else {
+          shouldChainNext = true;
+        }
       } catch (recreateErr) {
         syncStatus = 'error';
         ui.driveError =
           recreateErr instanceof Error ? recreateErr.message : 'Failed to save to Google Drive.';
       }
+    } else if (isTransientDriveError(err) && retryCount < 2) {
+      retryCount += 1;
+      const backoffMs = retryCount === 1 ? 1500 : 4000;
+      syncStatus = 'saving';
+      retryTimer = window.setTimeout(() => {
+        retryTimer = null;
+        void pushStateToDrive(false);
+      }, backoffMs);
     } else {
       syncStatus = 'error';
       ui.driveError = err instanceof Error ? err.message : 'Failed to save to Google Drive.';
     }
   } finally {
     isSyncInFlight = false;
+    const hasUnsyncedEdits = localRevision > syncedRevision || pendingForceSave;
+    const canContinue =
+      syncStatus !== 'expired' &&
+      syncStatus !== 'conflict' &&
+      syncStatus !== 'error' &&
+      retryTimer === null;
+
+    if ((shouldChainNext || hasUnsyncedEdits) && canContinue && saveTimer === null) {
+      // Brief coalesce before chaining the follow-up upload for any edits made mid-flight
+      saveTimer = window.setTimeout(() => {
+        saveTimer = null;
+        void pushStateToDrive(false);
+      }, 250);
+    }
     render();
   }
 }
 
 async function connectAndSyncDrive(options?: { silent?: boolean }): Promise<void> {
   if (!authSession) return;
+  if (isSyncInFlight) return;
+
+  // If we already have local edits queued for Drive, flush them cleanly instead of pulling over them
+  if (driveFile && (saveTimer !== null || localRevision > syncedRevision)) {
+    clearSyncTimers();
+    await pushStateToDrive(false);
+    return;
+  }
+
+  isSyncInFlight = true;
   syncStatus = 'connecting';
   ui.driveError = null;
   render();
+
+  let shouldPushAfterConnect = false;
+  let shouldForcePush = false;
 
   try {
     const token = await ensureFreshAccessToken();
@@ -325,13 +467,12 @@ async function connectAndSyncDrive(options?: { silent?: boolean }): Promise<void
           if (fallbackFound) {
             remoteResult = await readDailiesDriveFile(token, fallbackFound.id);
           } else {
-            const created = await createDailiesDriveFile(token, state);
-            driveFile = created.file;
-            lastSyncedFingerprint = created.fingerprint;
-            saveDriveFileMeta(driveFile);
+            const snapshot = state;
+            const snapshotRev = localRevision;
+            const created = await createDailiesDriveFile(token, snapshot);
+            recordSyncedSnapshot(created.file, snapshot, created.fingerprint, snapshotRev);
             syncStatus = 'synced';
             if (!options?.silent) showToast('Connected to Google Drive');
-            render();
             return;
           }
         } else {
@@ -347,26 +488,57 @@ async function connectAndSyncDrive(options?: { silent?: boolean }): Promise<void
       saveDriveFileMeta(driveFile);
 
       if (localFp === remoteResult.fingerprint) {
-        lastSyncedFingerprint = remoteResult.fingerprint;
+        recordSyncedSnapshot(remoteResult.file, state, remoteResult.fingerprint, localRevision);
         syncStatus = 'synced';
         if (!options?.silent) showToast('Synced with Google Drive');
       } else if (!localHasData && remoteHasData) {
-        lastSyncedFingerprint = remoteResult.fingerprint;
+        recordSyncedSnapshot(
+          remoteResult.file,
+          remoteResult.state,
+          remoteResult.fingerprint,
+          localRevision,
+        );
         syncStatus = 'synced';
         commitState(remoteResult.state, true);
         if (!options?.silent) showToast('Loaded your Dailies from Google Drive');
       } else if (localHasData && !remoteHasData) {
+        lastSyncedState = remoteResult.state;
         lastSyncedFingerprint = remoteResult.fingerprint;
-        await pushStateToDrive(true);
+        saveLastSyncedState(remoteResult.state);
+        shouldPushAfterConnect = true;
+        shouldForcePush = true;
         if (!options?.silent) showToast('Uploaded your Dailies to Google Drive');
       } else if (lastSyncedFingerprint && lastSyncedFingerprint === localFp) {
         // Local hasn't changed since last sync; remote has newer edits
-        lastSyncedFingerprint = remoteResult.fingerprint;
+        recordSyncedSnapshot(
+          remoteResult.file,
+          remoteResult.state,
+          remoteResult.fingerprint,
+          localRevision,
+        );
         syncStatus = 'synced';
         commitState(remoteResult.state, true);
         if (!options?.silent) showToast('Updated from Google Drive');
+      } else if (lastSyncedFingerprint && lastSyncedFingerprint === remoteResult.fingerprint) {
+        // Remote hasn't changed since last sync; push our offline local edits
+        shouldPushAfterConnect = true;
+      } else if (lastSyncedState) {
+        // Both local and Drive changed since our last synced base -> seamless 3-way merge
+        const merged = mergeThreeWay(lastSyncedState, state, remoteResult.state);
+        lastSyncedState = remoteResult.state;
+        lastSyncedFingerprint = remoteResult.fingerprint;
+        saveLastSyncedState(remoteResult.state);
+        commitState(merged, true);
+        localRevision += 1;
+        if (computeStateFingerprint(merged) === remoteResult.fingerprint) {
+          recordSyncedSnapshot(remoteResult.file, merged, remoteResult.fingerprint, localRevision);
+          syncStatus = 'synced';
+        } else {
+          shouldPushAfterConnect = true;
+        }
+        if (!options?.silent) showToast('Synced & merged with Google Drive');
       } else {
-        // Both local and Drive have distinct data -> let the user choose
+        // True first-time connect with no common ancestor and distinct data on both sides
         syncStatus = 'conflict';
         ui.pendingMerge = {
           mode: 'initial',
@@ -376,10 +548,10 @@ async function connectAndSyncDrive(options?: { silent?: boolean }): Promise<void
         };
       }
     } else {
-      const created = await createDailiesDriveFile(token, state);
-      driveFile = created.file;
-      lastSyncedFingerprint = created.fingerprint;
-      saveDriveFileMeta(driveFile);
+      const snapshot = state;
+      const snapshotRev = localRevision;
+      const created = await createDailiesDriveFile(token, snapshot);
+      recordSyncedSnapshot(created.file, snapshot, created.fingerprint, snapshotRev);
       syncStatus = 'synced';
       if (!options?.silent) showToast('Created dailies-data.json in Google Drive');
     }
@@ -391,9 +563,14 @@ async function connectAndSyncDrive(options?: { silent?: boolean }): Promise<void
       syncStatus = 'error';
       ui.driveError = err instanceof Error ? err.message : 'Could not connect to Google Drive.';
     }
+  } finally {
+    isSyncInFlight = false;
+    render();
   }
 
-  render();
+  if (shouldPushAfterConnect) {
+    await pushStateToDrive(shouldForcePush);
+  }
 }
 
 async function handleSignInClick(): Promise<void> {
@@ -428,6 +605,7 @@ async function handleSignInClick(): Promise<void> {
 }
 
 async function handleSignOut(): Promise<void> {
+  clearSyncTimers();
   const cfg = getGoogleConfig();
   if (authSession?.session && cfg.authWorkerUrl) {
     await logoutWorkerSession(cfg.authWorkerUrl, authSession.session);
@@ -438,12 +616,19 @@ async function handleSignOut(): Promise<void> {
   authSession = null;
   userProfile = null;
   driveFile = null;
+  lastSyncedState = null;
   lastSyncedFingerprint = null;
+  localRevision = 0;
+  syncedRevision = 0;
+  retryCount = 0;
+  mergeRetryCount = 0;
+  pendingForceSave = false;
   syncStatus = 'local';
   ui.driveError = null;
   ui.pendingMerge = null;
   clearSavedAuthSession();
   clearSavedDriveFile();
+  clearLastSyncedState();
   showToast('Signed out — data remains saved locally');
   render();
 }
@@ -457,18 +642,31 @@ async function resolveMergeChoice(choice: 'merge' | 'remote' | 'local'): Promise
   ui.pendingMerge = null;
 
   if (choice === 'remote') {
-    lastSyncedFingerprint = pending.remoteFingerprint;
+    recordSyncedSnapshot(
+      pending.remoteFile,
+      pending.remoteState,
+      pending.remoteFingerprint,
+      localRevision,
+    );
     syncStatus = 'synced';
     commitState(pending.remoteState, true);
     showToast('Loaded Google Drive data');
   } else if (choice === 'merge') {
-    const merged = mergeStates(state, pending.remoteState);
+    const merged = lastSyncedState
+      ? mergeThreeWay(lastSyncedState, state, pending.remoteState)
+      : mergeStates(state, pending.remoteState);
+    lastSyncedState = pending.remoteState;
     lastSyncedFingerprint = pending.remoteFingerprint;
+    saveLastSyncedState(pending.remoteState);
     commitState(merged, true);
+    localRevision += 1;
     await pushStateToDrive(true);
     showToast('Merged local & Google Drive data');
   } else {
+    lastSyncedState = pending.remoteState;
     lastSyncedFingerprint = pending.remoteFingerprint;
+    saveLastSyncedState(pending.remoteState);
+    localRevision += 1;
     await pushStateToDrive(true);
     showToast('Saved local data to Google Drive');
   }
@@ -2011,13 +2209,25 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
-// Auto-refresh from Drive when returning to the tab (if connected)
-window.addEventListener('focus', () => {
-  const todayNow = getTodayDateKey();
-  if (ui.view === 'today' && ui.selectedDate < todayNow) {
-    // Keep user's chosen past date if they intentionally navigated back
+// Flush any pending debounced save immediately when switching away from the tab
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden' && saveTimer !== null && authSession && driveFile) {
+    clearSyncTimers();
+    void pushStateToDrive(false);
   }
-  if (authSession && driveFile && syncStatus === 'synced' && !isSyncInFlight && saveTimer === null) {
+});
+
+// Auto-refresh from Drive when returning to the tab (only when idle with no unsaved edits)
+window.addEventListener('focus', () => {
+  if (
+    authSession &&
+    driveFile &&
+    syncStatus === 'synced' &&
+    !isSyncInFlight &&
+    saveTimer === null &&
+    retryTimer === null &&
+    localRevision === syncedRevision
+  ) {
     void connectAndSyncDrive({ silent: true });
   }
 });

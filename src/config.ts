@@ -104,6 +104,34 @@ export function clearSavedAuthSession(): void {
   }
 }
 
+const LAST_SYNCED_STATE_KEY = 'dailies_last_synced_state_v1';
+
+export function loadLastSyncedState(): DailiesState | null {
+  try {
+    const raw = window.localStorage.getItem(LAST_SYNCED_STATE_KEY);
+    if (!raw) return null;
+    return normalizeState(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+export function saveLastSyncedState(state: DailiesState): void {
+  try {
+    window.localStorage.setItem(LAST_SYNCED_STATE_KEY, JSON.stringify(state));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export function clearLastSyncedState(): void {
+  try {
+    window.localStorage.removeItem(LAST_SYNCED_STATE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
 export function getSavedDriveFile(): ConnectedDriveFile | null {
   try {
     const raw = window.localStorage.getItem(DRIVE_FILE_META_KEY);
@@ -114,6 +142,7 @@ export function getSavedDriveFile(): ConnectedDriveFile | null {
         id: parsed.id,
         name: typeof parsed.name === 'string' && parsed.name ? parsed.name : 'dailies-data.json',
         modifiedTime: typeof parsed.modifiedTime === 'string' ? parsed.modifiedTime : '',
+        headRevisionId: typeof parsed.headRevisionId === 'string' ? parsed.headRevisionId : '',
       };
     }
   } catch {

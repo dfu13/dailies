@@ -8,6 +8,7 @@ import {
   formatTime12h,
   getActivitiesForDate,
   mergeStates,
+  mergeThreeWay,
   normalizeRepeatRule,
   normalizeState,
   sortActivitiesForDay,
@@ -178,5 +179,45 @@ describe('historical completion rate & streaks', () => {
     expect(merged.activities.map((a) => a.name)).toEqual(['Stretch', 'Read']);
     expect(Object.keys(merged.completions['2026-12-30']).sort()).toEqual(['a1', 'a2']);
     expect(merged.completions['2026-12-29'].a1).toBe(400);
+  });
+
+  it('3-way merges concurrent checks, intentional unchecks, additions, and deletions', () => {
+    const a1 = makeActivity({ id: 'a1', name: 'Stretch', order: 0, updatedAt: 100 });
+    const a2 = makeActivity({ id: 'a2', name: 'Read', order: 1, updatedAt: 100 });
+    const a3 = makeActivity({ id: 'a3', name: 'Walk', order: 2, updatedAt: 100 });
+    const a4 = makeActivity({ id: 'a4', name: 'Piano', order: 3, updatedAt: 200 });
+
+    const base: DailiesState = {
+      version: 1,
+      activities: [a1, a2, a3],
+      completions: {
+        '2026-12-31': { a1: 100 }, // a1 was checked in base
+      },
+      updatedAt: 100,
+    };
+
+    // Local: unchecked a1, deleted a3
+    const local: DailiesState = {
+      version: 1,
+      activities: [a1, a2],
+      completions: {},
+      updatedAt: 200,
+    };
+
+    // Remote: kept a1 checked (unchanged), checked a2, added a4 and checked a4
+    const remote: DailiesState = {
+      version: 1,
+      activities: [a1, a2, a3, a4],
+      completions: {
+        '2026-12-31': { a1: 100, a2: 180, a4: 210 },
+      },
+      updatedAt: 210,
+    };
+
+    const merged = mergeThreeWay(base, local, remote);
+    // a3 deleted locally, a4 added remotely
+    expect(merged.activities.map((a) => a.id)).toEqual(['a1', 'a2', 'a4']);
+    // a1 uncheck respected, a2 & a4 checks preserved
+    expect(Object.keys(merged.completions['2026-12-31']).sort()).toEqual(['a2', 'a4']);
   });
 });

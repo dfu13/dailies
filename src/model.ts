@@ -663,6 +663,118 @@ export function mergeStates(local: DailiesState, remote: DailiesState): DailiesS
   };
 }
 
+function activityEquals(a: Activity, b: Activity): boolean {
+  return (
+    a.name === b.name &&
+    a.time === b.time &&
+    a.notes === b.notes &&
+    a.startDate === b.startDate &&
+    a.order === b.order &&
+    a.archived === b.archived &&
+    a.archivedAt === b.archivedAt &&
+    JSON.stringify(a.repeat) === JSON.stringify(b.repeat)
+  );
+}
+
+/**
+ * Deterministic 3-way merge using the last synced `base` snapshot.
+ * Cleanly preserves concurrent checks, intentional unchecks, additions, edits, and deletions
+ * across tabs/devices without interrupting the user with conflict prompts.
+ */
+export function mergeThreeWay(
+  base: DailiesState,
+  local: DailiesState,
+  remote: DailiesState,
+): DailiesState {
+  const baseActs = new Map(base.activities.map((a) => [a.id, a]));
+  const localActs = new Map(local.activities.map((a) => [a.id, a]));
+  const remoteActs = new Map(remote.activities.map((a) => [a.id, a]));
+
+  const allActIds = new Set([...baseActs.keys(), ...localActs.keys(), ...remoteActs.keys()]);
+  const mergedActivities: Activity[] = [];
+
+  for (const id of allActIds) {
+    const b = baseActs.get(id);
+    const l = localActs.get(id);
+    const r = remoteActs.get(id);
+
+    if (l && r) {
+      if (activityEquals(l, r)) {
+        mergedActivities.push(l.updatedAt >= r.updatedAt ? l : r);
+      } else if (b && activityEquals(l, b)) {
+        mergedActivities.push(r);
+      } else if (b && activityEquals(r, b)) {
+        mergedActivities.push(l);
+      } else {
+        mergedActivities.push(l.updatedAt >= r.updatedAt ? l : r);
+      }
+    } else if (l && !r) {
+      // Deleted on remote (if present in base) vs newly created locally
+      if (!b || !activityEquals(l, b)) {
+        mergedActivities.push(l);
+      }
+    } else if (!l && r) {
+      // Deleted locally (if present in base) vs newly created on remote
+      if (!b || !activityEquals(r, b)) {
+        mergedActivities.push(r);
+      }
+    }
+  }
+
+  const allDates = new Set([
+    ...Object.keys(base.completions),
+    ...Object.keys(local.completions),
+    ...Object.keys(remote.completions),
+  ]);
+  const survivingActIds = new Set(mergedActivities.map((a) => a.id));
+  const mergedCompletions: CompletionsByDate = {};
+
+  for (const d of allDates) {
+    const bDay = base.completions[d] || {};
+    const lDay = local.completions[d] || {};
+    const rDay = remote.completions[d] || {};
+    const dayIds = new Set([
+      ...Object.keys(bDay),
+      ...Object.keys(lDay),
+      ...Object.keys(rDay),
+    ]);
+
+    const nextDay: Record<string, number> = {};
+    for (const actId of dayIds) {
+      if (!survivingActIds.has(actId)) continue;
+      const inB = typeof bDay[actId] === 'number';
+      const inL = typeof lDay[actId] === 'number';
+      const inR = typeof rDay[actId] === 'number';
+
+      if (inL && inR) {
+        nextDay[actId] = Math.max(lDay[actId], rDay[actId]);
+      } else if (!inL && !inR) {
+        // Both unchecked
+      } else if (inL !== inR) {
+        // Exactly one side changed relative to base
+        if (inL === inB) {
+          // Local unchanged -> take remote
+          if (inR) nextDay[actId] = rDay[actId];
+        } else {
+          // Remote unchanged -> take local
+          if (inL) nextDay[actId] = lDay[actId];
+        }
+      }
+    }
+
+    if (Object.keys(nextDay).length > 0) {
+      mergedCompletions[d] = nextDay;
+    }
+  }
+
+  return {
+    version: 1,
+    activities: mergedActivities.sort((a, b) => a.order - b.order),
+    completions: mergedCompletions,
+    updatedAt: Date.now(),
+  };
+}
+
 /** Deterministic content fingerprint (ignoring top-level updatedAt) for sync conflict checks. */
 export function computeStateFingerprint(state: DailiesState): string {
   const sortedActivities = [...state.activities]
