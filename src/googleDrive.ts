@@ -128,7 +128,18 @@ export function startWorkerSignIn(workerUrl: string): void {
 
 export function consumeWorkerAuthHash(): { auth?: StoredAuthSession; error?: string } | null {
   const rawHash = window.location.hash || '';
-  if (!rawHash.startsWith('#dailies_auth=') && !rawHash.startsWith('#dailies_auth_error=')) {
+  const authPrefix = rawHash.startsWith('#dailies_auth=')
+    ? '#dailies_auth='
+    : rawHash.startsWith('#veli_auth=')
+      ? '#veli_auth='
+      : null;
+  const errPrefix = rawHash.startsWith('#dailies_auth_error=')
+    ? '#dailies_auth_error='
+    : rawHash.startsWith('#veli_auth_error=')
+      ? '#veli_auth_error='
+      : null;
+
+  if (!authPrefix && !errPrefix) {
     return null;
   }
 
@@ -139,12 +150,12 @@ export function consumeWorkerAuthHash(): { auth?: StoredAuthSession; error?: str
     // ignore
   }
 
-  if (rawHash.startsWith('#dailies_auth_error=')) {
-    return { error: decodeURIComponent(rawHash.slice('#dailies_auth_error='.length)) };
+  if (errPrefix) {
+    return { error: decodeURIComponent(rawHash.slice(errPrefix.length)) };
   }
 
   try {
-    const b64url = rawHash.slice('#dailies_auth='.length);
+    const b64url = rawHash.slice(authPrefix!.length);
     const b64 = b64url.replace(/-/g, '+').replace(/_/g, '/');
     const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
     const binary = atob(b64 + pad);
